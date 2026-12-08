@@ -5,107 +5,54 @@
 
 ![leaflash](./leaflash-main.png)
 
-Development CLI for the [LeafKVM](https://www.crowdsupply.com/leafkvm/leafkvm) device.
+Command-line tool to install firmware on a [LeafKVM](https://www.crowdsupply.com/leafkvm/leafkvm) over USB.
 
-```text
-leaflash flash -i image.img             # SD card; in-place A/B-aware refresh
-leaflash tui                             # interactive
-leaflash usb <subcommand>                # nested rockusb-cli
-leaflash switch-rootfs                  # flip the bootable A/B slot
-```
+## Download
 
-Every subcommand also has short aliases: `f`/`sd`, `ub`/`spi`, `t`, `us`, `sw`/`switch`.
-
-## Subcommands
-
-### `flash` (alias `f`, `sd`) — write to the SD card
-
-Manages an A/B layout: `rootfs_a`, `rootfs_b`, `userdata`. The common
-case is an in-place refresh that **does not touch the partition table
-or userdata**:
+Get the binary for your system from [Releases](https://github.com/Leafkvm/leaflash/releases/latest), for example on Linux:
 
 ```sh
-leaflash flash -i image.img       # writes to whichever slot the GPT marks bootable
-leaflash flash -i image.img -p rootfs_b   # write to the other slot
-leaflash flash -i image.img -p both       # write to both slots
-leaflash flash -i image.img -r            # also reset the device after flash
+curl -L -o leaflash https://github.com/Leafkvm/leaflash/releases/latest/download/leaflash-linux-amd64
+chmod +x leaflash
 ```
 
-Defaults that the on-disk GPT supplies when omitted:
+## Update the firmware
 
-- `-p, --partition` — the slot with the legacy-BIOS-bootable bit.
-- `-s, --rootfs-size` — size of one rootfs slot, read from the GPT.
-
-The first time you flash a card (or any time the layout changes) you need
-explicit values **and** `--allow-partition`, since rewriting the GPT
-destroys userdata:
+1. Put the board in loader mode: in the web UI (Settings > Advanced > Loader mode), from the LCD menu, or hold the BOOT button while powering on and choose Boot > Loader mode.
+2. Connect the board's USB-C port to your computer.
+3. Run:
 
 ```sh
-leaflash flash -i image.img -s 256MiB -p rootfs_a --allow-partition
+leaflash install          # latest firmware; your settings and files are kept
+leaflash install --wipe   # factory reset: erases everything on the board, then installs
 ```
 
-Other flags:
+leaflash downloads the firmware for your board, shows what it is going to do and asks before writing.
 
-| Flag | Meaning |
-|---|---|
-| `-d, --device <bus>:<address>` | pick a specific RockUSB device when several are attached |
-| `-r, --reset-after-flash` | reboot the device when the flash finishes |
-| `-m, --userdata-magic` | write `LEAFKVMUSERDATAMAGIC` at the start and end of userdata so the bootloader auto-wipes it on next boot (rather than prompting) |
-| `-p, --partition <rootfs_a\|rootfs_b\|both>` | target slot(s) |
-| `--allow-partition` | required guard for any flash that rewrites the GPT |
+If the board's debug UART is connected, add `--uart`: leaflash can then switch a running board into loader mode itself and check the new firmware afterwards.
 
-### `tui` (alias `t`) — interactive TUI
+## Other commands
 
-Multi-device aware (`r` refreshes, `1`-`9` selects when more than one
-RockUSB device is attached). After picking an image and rootfs size,
-press the Flash button to open a confirmation dialog that lists the
-target slot, both partition sizes, the SD capacity, and an estimate of
-userdata. The chosen slot renders as `rootfs_X (active)` in green when
-it matches the slot the on-disk GPT marks bootable, so you can
-immediately tell whether the flash is an in-place refresh or a slot
-switch.
+- `leaflash info` shows the connected board and its state. It changes nothing.
+- `leaflash reset` reboots a board in loader mode into its system; `leaflash reset loader --uart` takes a running board to loader mode.
+- `leaflash flash -i image.img` writes a local image to the board's SD card.
 
-Keys (top-level): `Tab` cycles focus, `q`/`Esc`/`Ctrl-C` quits,
-`r` refreshes devices, `1`-`9` selects a device, `b` toggles
-reboot-after-flash, `m` toggles userdata-magic, `p` toggles target
-partition (`A → B → Both → A`).
+`leaflash --help` and `leaflash <command> --help` list everything else.
 
-### `switch-rootfs` (alias `sw`, `switch`) — flip the active slot
+## Linux
 
-Toggles the `LegacyBIOSBootable` attribute between `rootfs_a` and
-`rootfs_b` on the SD card's GPT, so the next boot uses the other slot.
-With no `--partition`, it switches to whichever slot is currently
-inactive; if neither slot is marked active it warns and picks
-`rootfs_a`.
+To use leaflash without root, install its udev rules once:
 
 ```sh
-leaflash switch-rootfs                # flip to the inactive slot
-leaflash switch-rootfs -p rootfs_b    # explicitly target rootfs_b
-leaflash switch-rootfs -d 1:5         # pick a specific RockUSB device
+leaflash udev-rules | sudo tee /etc/udev/rules.d/70-leafkvm.rules && sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-### `usb` (alias `rk`) — low-level rockusb
+## Windows
 
-Nested verbatim from
-[`rockusb-cli`](https://github.com/wtdcode/rockchiprs/tree/dev/rockusb-cli):
-`list`, `download-boot`, `read`/`write` LBAs, `switch-storage`,
-`reset-device`, …  Useful for one-off operations (recovery, exploring
-flash state) when the higher-level subcommands aren't a fit.
+Loader mode needs no driver. A board in mask ROM mode needs the WinUSB driver once: install it with [Zadig](https://zadig.akeo.ie/) for the device with USB ID `2207 110F`.
 
 ## Build
 
 ```sh
 cargo build --release
-```
-
-The `Release` GitHub workflow cross-compiles on every `v*` tag and
-publishes raw binaries for Linux (musl), macOS, and Windows on both
-amd64 and aarch64 — `leaflash-linux-amd64`, `leaflash-linux-aarch64`,
-`leaflash-macos-amd64`, `leaflash-macos-aarch64`,
-`leaflash-win-amd64.exe`, `leaflash-win-aarch64.exe`. One curl, no
-extract:
-
-```sh
-curl -L -o leaflash https://github.com/Leafkvm/leaflash/releases/latest/download/leaflash-linux-amd64
-chmod +x leaflash
 ```
