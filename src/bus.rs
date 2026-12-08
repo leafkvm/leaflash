@@ -19,9 +19,10 @@ use crate::report::Report;
 pub const ROCKCHIP_VID: u16 = 0x2207;
 /// What the LeafKVM loader calls itself.
 pub const LEAFKVM_LOADER_PRODUCT: &str = "LeafKVM in Loader Mode";
-/// bcdDevice of the old U-Boot rockusb (the LeafKVM loader's is 0x0301, the
-/// mask ROM's 0x0100).
+/// bcdDevice of the old U-Boot rockusb (the LeafKVM loader's is 0x0301).
 pub const BCD_OLD_UBOOT: u16 = 0x0223;
+/// bcdDevice of the RV1126B mask ROM.
+pub const BCD_MASKROM: u16 = 0x0100;
 /// The running system's USB gadget.
 pub const GADGET_VID: u16 = 0x1D6B;
 pub const GADGET_PID: u16 = 0x0104;
@@ -79,6 +80,9 @@ impl Found {
             Some("USB download gadget") => Kind::OldLoader,
             _ if bcd_device == BCD_OLD_UBOOT => Kind::OldLoader,
             None if manufacturer.is_none() => Kind::MaskRom,
+            // In case an OS reports a generic description for a device
+            // without strings: never talk to what may be the mask ROM.
+            _ if bcd_device == BCD_MASKROM => Kind::MaskRom,
             _ => Kind::Other,
         }
     }
@@ -219,8 +223,9 @@ mod tests {
             OldLoader
         );
         assert_eq!(Found::classify(None, None, 0x0223), OldLoader);
+        assert_eq!(Found::classify(Some("USB Device"), None, 0x0100), MaskRom);
         assert_eq!(
-            Found::classify(Some("rk3588"), Some("Rockchip"), 0x0100),
+            Found::classify(Some("rk3588"), Some("Rockchip"), 0x0200),
             Other
         );
     }
