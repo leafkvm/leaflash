@@ -47,10 +47,6 @@ To use leaflash without root, install its udev rules once:
 leaflash udev-rules | sudo tee /etc/udev/rules.d/70-leafkvm.rules && sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-## Windows
-
-Loader mode needs no driver.
-
 ## Build
 
 ```sh
