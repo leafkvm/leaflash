@@ -69,9 +69,8 @@ jobs:
           key: ${{ matrix.target }}
 
       # ---------- Linux musl via cargo-zigbuild ----------
-      # zig provides a self-contained C cross-toolchain (incl. musl libc and
-      # Linux kernel headers) for both x86_64 and aarch64 musl targets, so
-      # libusb1-sys's vendored build compiles cleanly without symlink hacks.
+      # zig provides a self-contained C cross-toolchain (incl. musl libc) for
+      # both x86_64 and aarch64 musl targets, for the C in ring (TLS).
       - name: Setup zig
         if: matrix.use_zig
         uses: mlugg/setup-zig@v1
@@ -83,8 +82,8 @@ jobs:
         run: cargo install --locked cargo-zigbuild
 
       # ---------- Windows arm64: enable the MSVC arm64 cross toolchain ----------
-      # libusb1-sys's vendored build invokes cc, which auto-detects MSVC by
-      # walking PATH and the active VCINSTALLDIR. The default windows-latest
+      # ring's build (TLS) invokes cc, which auto-detects MSVC by walking
+      # PATH and the active VCINSTALLDIR. The default windows-latest
       # environment activates the x64 host/x64 target tools; for arm64 we
       # need to switch to the x64 host / arm64 target environment.
       - name: Setup MSVC arm64 environment
