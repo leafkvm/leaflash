@@ -19,6 +19,7 @@ use ratatui_explorer::FileExplorer;
 
 use crate::device;
 use crate::flash::{self, Config, Partition, ProgressHandle, Report};
+use crate::layout::DEFAULT_ROOTFS_SIZE;
 
 const SECTOR_SIZE: u64 = flash::SECTOR_SIZE;
 
@@ -76,7 +77,7 @@ pub fn run() -> Result<()> {
     let mut app = App {
         explorer,
         selected_image: None,
-        size_input: "256MiB".to_string(),
+        size_input: format!("{}MiB", DEFAULT_ROOTFS_SIZE / (1024 * 1024)),
         focus: Focus::Picker,
         log: Arc::new(Mutex::new(Vec::new())),
         progress: Arc::new(Mutex::new(None)),
@@ -277,7 +278,11 @@ fn handle_confirm_key(app: &mut App, key: &crossterm::event::KeyEvent) -> Result
             // and clears the auto-enabled flag; the app-level preference
             // is re-synced so a later flash starts from the user's last
             // explicit choice.
-            if let Some(pc) = app.pending_confirm.as_mut() {
+            // A new partition table always gets the mark: a fresh
+            // userdata partition is formatted only when it is there.
+            if let Some(pc) = app.pending_confirm.as_mut()
+                && pc.layout_matches
+            {
                 pc.cfg.userdata_magic = !pc.cfg.userdata_magic;
                 pc.magic_auto = false;
                 app.userdata_magic = pc.cfg.userdata_magic;
@@ -405,12 +410,11 @@ fn open_confirmation(app: &mut App) -> Result<()> {
 }
 
 fn kickoff_flash(app: &mut App, cfg: Config) {
-    let Some(dev_summary) = app.devices.get(app.selected_device).copied() else {
+    let Some(dev_summary) = app.devices.get(app.selected_device).cloned() else {
         app.error_msg = Some("No device selected".to_string());
         return;
     };
-    let bus = dev_summary.bus;
-    let address = dev_summary.address;
+    let spec = dev_summary.spec.clone();
 
     *app.flashing.lock().unwrap() = true;
     let log = app.log.clone();
@@ -418,9 +422,8 @@ fn kickoff_flash(app: &mut App, cfg: Config) {
     let result_slot = app.flash_result.clone();
 
     log.lock().unwrap().push(format!(
-        "Starting flash: device={}:{} image={} target={} rootfs_size={} bytes reset={} userdata_magic={}",
-        bus,
-        address,
+        "Starting flash: device={} image={} target={} rootfs_size={} bytes reset={} userdata_magic={}",
+        spec,
         cfg.image.display(),
         cfg.target_partition,
         cfg.rootfs_size_bytes,
@@ -431,8 +434,8 @@ fn kickoff_flash(app: &mut App, cfg: Config) {
     thread::spawn(move || {
         let report = TuiReport { log: log.clone(), progress: progress.clone() };
         let res: Result<()> = (|| {
-            let dev = device::open_at(bus, address)?;
-            flash::flash_image(dev, &cfg, &report)?;
+            let mut dev = device::open(Some(&spec))?;
+            flash::flash_image(&mut *dev, &cfg, &report)?;
             Ok(())
         })();
         *result_slot.lock().unwrap() = Some(res.map_err(|e| e.to_string()));
@@ -477,10 +480,17 @@ fn reprobe_selected(app: &mut App) {
     app.sd_total_bytes = None;
     app.sd_total_sectors = None;
     app.sd_existing = None;
-    let Some(d) = app.devices.get(app.selected_device).copied() else {
+    let Some(d) = app.devices.get(app.selected_device).cloned() else {
         return;
     };
-    match device::probe_sd_full_at(d.bus, d.address) {
+    if !d.available() {
+        app.log
+            .lock()
+            .unwrap()
+            .push(format!("{}: not in loader mode, not probed", d.label));
+        return;
+    }
+    match device::probe_sd(&d.spec) {
         Ok(p) => {
             app.sd_total_bytes = Some(p.total_bytes);
             app.sd_total_sectors = Some(p.total_sectors);
@@ -500,9 +510,8 @@ fn reprobe_selected(app: &mut App) {
                 }
             }
             app.log.lock().unwrap().push(format!(
-                "Probed device {}:{}: SD {} MiB{}",
-                d.bus,
-                d.address,
+                "Probed device {}: SD {} MiB{}",
+                d.spec,
                 p.total_bytes / (1024 * 1024),
                 match p.existing.and_then(|li| li.active) {
                     Some(active) => format!(" (existing leaflash GPT, active = {active})"),
@@ -515,7 +524,7 @@ fn reprobe_selected(app: &mut App) {
             app.log
                 .lock()
                 .unwrap()
-                .push(format!("Could not probe device {}:{}: {e}", d.bus, d.address));
+                .push(format!("Could not probe device {}: {e}", d.spec));
         }
     }
 }
@@ -619,20 +628,12 @@ fn draw_devices(f: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             Style::default().fg(Color::Red),
         )));
     } else if app.devices.is_empty() {
-        lines.push(Line::from("No RockUSB devices found"));
+        lines.push(Line::from("No Rockchip devices found"));
     } else {
         for (i, d) in app.devices.iter().enumerate() {
             let selected = i == app.selected_device;
             let marker = if selected { ">" } else { " " };
-            let status = if d.available { "ok" } else { "unavailable" };
-            let label = format!(
-                "{} {}) RockUSB bus {} addr {} ({})",
-                marker,
-                i + 1,
-                d.bus,
-                d.address,
-                status
-            );
+            let label = format!("{} {}) {}", marker, i + 1, d.label);
             let style = if selected {
                 Style::default()
                     .fg(Color::Yellow)
@@ -842,7 +843,7 @@ fn draw_confirm_overlay(f: &mut ratatui::Frame<'_>, app: &App, pc: &PendingConfi
     }
     if !app.devices.is_empty() {
         if let Some(d) = app.devices.get(app.selected_device) {
-            push(&mut lines, "device", format!("RockUSB bus {} addr {}", d.bus, d.address));
+            push(&mut lines, "device", d.label.clone());
         }
     }
     push(
@@ -851,7 +852,7 @@ fn draw_confirm_overlay(f: &mut ratatui::Frame<'_>, app: &App, pc: &PendingConfi
         if cfg.reset_after_flash { "ON".to_string() } else { "off".to_string() },
     );
     if cfg.userdata_magic {
-        let value = if pc.magic_auto { "ON (GPT Layout Change)" } else { "ON" };
+        let value = if pc.magic_auto { "ON (new partition table)" } else { "ON" };
         lines.push(Line::from(vec![
             Span::styled(format!("  {:<22}", "userdata-magic"), Style::default().fg(Color::DarkGray)),
             Span::styled(

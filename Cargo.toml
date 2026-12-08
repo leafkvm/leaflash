@@ -14,18 +14,23 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-crc32fast = "1"
 crossterm = "0.28"
+ctrlc = "3"
 fastrand = "2"
-gptman = "1"
+gptman = { version = "3", default-features = false }
+hex = "0.4"
 indicatif = "0.17"
+# Pure Rust USB: no libusb to build for every target. Only lists devices
+# directly; transfers go through rockusb's blocking nusb transport.
+nusb = "0.2"
 ratatui = "0.29"
 ratatui-explorer = "0.2"
-rockusb = { git = "https://github.com/wtdcode/rockchiprs", branch = "dev", features = ["libusb"] }
-rockusb-cli = { git = "https://github.com/wtdcode/rockchiprs", branch = "dev", features = ["libusb"] }
-# Compile libusb from source so we don't need a system libusb anywhere — keeps
-# cross-compiling (musl, both darwin slices, Windows) self-contained.
-rusb = { version = "0.9", features = ["vendored"] }
+rockusb = { git = "https://github.com/wtdcode/rockchiprs", branch = "main", default-features = false, features = ["nusb-blocking"] }
+sha2 = "0.10"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 strip = true

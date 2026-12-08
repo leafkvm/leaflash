@@ -1,22 +1,23 @@
-use anyhow::{Result, anyhow, bail};
+//! `leaflash switch-rootfs`: make the other slot the one that boots.
+
+use anyhow::{Result, bail};
 use clap::Args;
-use gptman::GPT;
-use rockusb::protocol::StorageIndex;
 
 use crate::device;
 use crate::flash::Partition;
-
-const ATTR_LEGACY_BIOS_BOOTABLE: u64 = 0x4;
+use crate::layout::{Active, CardTable, Slot};
+use crate::media;
+use crate::report::Cli;
+use crate::sd;
 
 #[derive(Debug, Args, Clone)]
 pub struct SwitchRootfsArgs {
-    /// Target a specific RockUSB device as <bus>:<address>. If omitted
-    /// and exactly one device is attached, that one is used.
-    #[arg(short, long, value_parser = device::parse_device_addr)]
-    pub device: Option<device::DeviceAddr>,
-    /// Slot to make active. If omitted, switch to the inactive slot;
-    /// if neither slot is currently active, default to rootfs_a with a
-    /// warning.
+    /// The board, as <port> or <bus>:<address>, when more than one
+    /// Rockchip device is attached.
+    #[arg(short, long)]
+    pub device: Option<String>,
+    /// Slot to make active. Without it, the one that is not active now
+    /// (rootfs_a, with a warning, when neither is).
     #[arg(short = 'p', long, value_parser = parse_partition)]
     pub partition: Option<Partition>,
 }
@@ -32,88 +33,44 @@ fn parse_partition(s: &str) -> Result<Partition, String> {
 }
 
 pub fn run(args: SwitchRootfsArgs) -> Result<()> {
-    let mut dev = match args.device {
-        Some(addr) => device::open_at(addr.bus, addr.address)?,
-        None => device::open_single()?,
+    let mut loader = device::open(args.device.as_deref())?;
+    let loader = &mut *loader;
+    media::require_capabilities(loader)?;
+    let probe = sd::probe(loader)?;
+    let table: CardTable = match probe.table {
+        Ok(t) if t.layout.is_some() => t,
+        _ => bail!(
+            "the SD card does not have a LeafKVM A/B layout (rootfs_a, rootfs_b, userdata); \
+             flash one with `leaflash install --wipe` or `leaflash flash` first"
+        ),
     };
-    dev.switch_storage(StorageIndex::Sd)?;
-    let current = dev.get_storage()?;
-    if current != StorageIndex::Sd {
-        bail!("failed to switch storage to SD; current: {:?}", current);
-    }
-
-    let mut io = dev.into_io()?;
-    let mut gpt = GPT::find_from(&mut io)
-        .map_err(|e| anyhow!("no readable GPT on the SD card: {}", e))?;
-
-    if !gpt[1].is_used()
-        || !gpt[2].is_used()
-        || gpt[1].partition_name.as_str() != "rootfs_a"
-        || gpt[2].partition_name.as_str() != "rootfs_b"
-    {
-        bail!(
-            "SD card does not have a leaflash A/B layout (rootfs_a + rootfs_b in slots 1 and 2); \
-             flash one with `leaflash flash` first"
-        );
-    }
-
-    let a_active = (gpt[1].attribute_bits & ATTR_LEGACY_BIOS_BOOTABLE) != 0;
-    let b_active = (gpt[2].attribute_bits & ATTR_LEGACY_BIOS_BOOTABLE) != 0;
-
+    let current = table.active.clone();
     let target = match args.partition {
-        Some(p) => p,
-        None => match (a_active, b_active) {
-            (true, false) => Partition::RootfsB,
-            (false, true) => Partition::RootfsA,
-            (true, true) => {
-                eprintln!(
-                    "warning: both rootfs_a and rootfs_b are marked active; defaulting to rootfs_a"
-                );
-                Partition::RootfsA
-            }
-            (false, false) => {
-                eprintln!(
-                    "warning: neither rootfs_a nor rootfs_b is marked active; defaulting to rootfs_a"
-                );
-                Partition::RootfsA
+        Some(Partition::RootfsA) => Slot::A,
+        Some(Partition::RootfsB) => Slot::B,
+        Some(Partition::Both) => bail!("switch-rootfs only supports rootfs_a or rootfs_b"),
+        None => match &current {
+            Active::Slot(s) => s.other(),
+            _ => {
+                eprintln!("warning: neither rootfs slot is active; defaulting to rootfs_a");
+                Slot::A
             }
         },
     };
-
-    let current_label = match (a_active, b_active) {
-        (true, false) => "rootfs_a",
-        (false, true) => "rootfs_b",
-        (true, true) => "both",
-        (false, false) => "neither",
-    };
+    let both = table.partitions.iter().filter(|p| p.3).count();
     println!(
-        "Active slot: {} -> switching to {}",
-        current_label,
-        target.name()
+        "Active slot: {} -> switching to {target}",
+        match &current {
+            Active::Slot(s) => s.to_string(),
+            Active::Other(n) => n.clone(),
+            Active::None => "none".into(),
+        }
     );
-
-    if target == Partition::Both {
-        bail!("switch-rootfs only supports rootfs_a or rootfs_b");
-    }
-
-    let (a_bits, b_bits) = match target {
-        Partition::RootfsA => (ATTR_LEGACY_BIOS_BOOTABLE, 0),
-        Partition::RootfsB => (0, ATTR_LEGACY_BIOS_BOOTABLE),
-        Partition::Both => unreachable!(),
-    };
-
-    if gpt[1].attribute_bits == a_bits && gpt[2].attribute_bits == b_bits {
-        println!("Nothing to do; {} is already the only active slot.", target.name());
+    if current == Active::Slot(target) && both == 1 {
+        println!("Nothing to do; {target} is already the only active slot.");
         return Ok(());
     }
-
-    gpt[1].attribute_bits = a_bits;
-    gpt[2].attribute_bits = b_bits;
-
-    gpt.write_into(&mut io)?;
-    use std::io::Write;
-    io.flush()?;
-
-    println!("Done. Next boot will use {}.", target.name());
+    sd::activate(loader, target, &Cli)?;
+    println!("Done. Next boot will use {target}.");
     Ok(())
 }
