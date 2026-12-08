@@ -276,6 +276,22 @@ impl Bus for FakeBus {
     }
 }
 
+/// The fake board's debug UART reset lines.
+pub struct FakeUart {
+    pub world: Rc<RefCell<World>>,
+}
+
+impl crate::uart::ResetLines for FakeUart {
+    fn reset(&mut self, maskrom: bool) -> Result<()> {
+        let mut w = self.world.borrow_mut();
+        w.ops.push(Op::UartReset { maskrom });
+        w.ram_booted = false;
+        w.provision[6] = 0;
+        w.go(500, if maskrom { Mode::MaskRom } else { Mode::Linux });
+        Ok(())
+    }
+}
+
 pub struct FakeLoader {
     world: Rc<RefCell<World>>,
     generation: u64,
@@ -465,4 +481,101 @@ impl Loader for FakeLoader {
     }
 
     fn set_timeout(&mut self, _timeout: Duration) {}
+}
+
+impl World {
+    /// What the board boots: the active slot's filesystem label and
+    /// PARTUUID, read from the fake card as the bootloader would.
+    pub fn booted(&self) -> Option<(String, String)> {
+        use crate::layout::{CardTable, GPT_BACKUP_SECTORS, GPT_PRIMARY_READ_SECTORS};
+        let mut disk = crate::sparse::SparseDisk::new(self.sd_sectors);
+        disk.load(
+            0,
+            &self.sd_bytes(0, (GPT_PRIMARY_READ_SECTORS * SECTOR) as usize),
+        );
+        let backup = self.sd_sectors - GPT_BACKUP_SECTORS;
+        disk.load(
+            backup,
+            &self.sd_bytes(backup, (GPT_BACKUP_SECTORS * SECTOR) as usize),
+        );
+        let gpt = gptman::GPT::read_from(&mut disk, SECTOR).ok()?;
+        let slot = CardTable::from_gpt(&gpt).active_slot()?;
+        let (_, entry) = gpt
+            .iter()
+            .find(|(_, e)| e.is_used() && e.partition_name.as_str() == slot.name())?;
+        let head = self.sd_bytes(entry.starting_lba, crate::fsinfo::HEAD_LEN);
+        let fs = crate::fsinfo::inspect(&head)?;
+        Some((fs.label, crate::sd::partuuid(&entry.unique_partition_guid)))
+    }
+}
+
+/// The fake board's debug UART: reset lines and a console.
+pub struct FakeUartHost {
+    pub world: Rc<RefCell<World>>,
+    pub commands: Vec<String>,
+}
+
+impl FakeUartHost {
+    pub fn new(world: Rc<RefCell<World>>) -> FakeUartHost {
+        FakeUartHost {
+            world,
+            commands: Vec::new(),
+        }
+    }
+}
+
+impl crate::entry::UartHost for FakeUartHost {
+    fn port(&self) -> Option<std::path::PathBuf> {
+        Some("/dev/fake-uart".into())
+    }
+
+    fn reset(&mut self, maskrom: bool) -> Result<()> {
+        FakeUart {
+            world: self.world.clone(),
+        }
+        .reset_lines(maskrom)
+    }
+
+    fn run(&mut self, cmd: &str, _timeout: Duration) -> Result<(String, i32)> {
+        self.commands.push(cmd.to_string());
+        let mut w = self.world.borrow_mut();
+        // Logging in waits for the system to boot.
+        for _ in 0..600 {
+            if w.mode == Mode::Linux {
+                break;
+            }
+            w.now_ms += 100;
+            w.tick();
+        }
+        if w.mode != Mode::Linux {
+            bail!("no login prompt");
+        }
+        let (label, uuid) = w.booted().unwrap_or_default();
+        Ok((
+            format!(
+                "HW_LABEL=0002\nSW_VERSION=0037\nFIRMWARE_LABEL={label}\nquiet root=PARTUUID={uuid} rootwait"
+            ),
+            0,
+        ))
+    }
+
+    fn fire(&mut self, cmd: &str) -> Result<()> {
+        self.commands.push(cmd.to_string());
+        let mut w = self.world.borrow_mut();
+        if w.mode != Mode::Linux {
+            bail!("no shell on the console");
+        }
+        if cmd == "reboot loader" {
+            w.go(3000, Mode::Loader);
+        } else if cmd == crate::uart::MASKROM_DEVMEM {
+            w.go(1000, Mode::MaskRom);
+        }
+        Ok(())
+    }
+}
+
+impl FakeUart {
+    fn reset_lines(&mut self, maskrom: bool) -> Result<()> {
+        crate::uart::ResetLines::reset(self, maskrom)
+    }
 }
