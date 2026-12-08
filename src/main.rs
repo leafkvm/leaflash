@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand};
 mod board;
 mod bus;
 mod device;
+mod download;
 mod entry;
 mod env;
 #[cfg(test)]
@@ -15,12 +16,14 @@ mod flash;
 mod fsinfo;
 mod idblock;
 mod info;
+mod install;
 mod interrupt;
 mod layout;
 mod media;
 mod nor;
 mod otp;
 mod platform;
+mod prod;
 mod report;
 mod sd;
 mod sparse;
@@ -42,6 +45,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Top {
+    /// Install firmware on a board in loader mode (the latest stable release
+    /// for it, from the LeafKVM firmware server)
+    #[command(alias = "i")]
+    Install(InstallArgs),
     /// Show the boards on USB and, for one in loader mode, its state (read-only)
     Info(TargetArgs),
     /// Reset the board: into its system, the mask ROM or loader mode
@@ -88,6 +95,56 @@ struct TargetArgs {
     /// CH340 found when given without a value
     #[arg(long, num_args = 0..=1, default_missing_value = "auto", value_name = "PORT")]
     uart: Option<String>,
+}
+
+#[derive(Args)]
+struct InstallArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    /// Factory reset: erase the whole SD card and re-partition it (all data
+    /// on the board is lost), then install into rootfs_a
+    #[arg(long)]
+    wipe: bool,
+    /// Slot size for --wipe
+    #[arg(long, value_parser = layout::parse_size, default_value = "512MiB")]
+    rootfs_size: u64,
+    /// Firmware channel
+    #[arg(long, default_value = prod::DEFAULT_CHANNEL)]
+    channel: String,
+    /// A specific firmware version instead of the channel's
+    #[arg(long)]
+    version: Option<i64>,
+    /// Firmware server
+    #[arg(long, default_value = prod::DEFAULT_SERVER, hide = true)]
+    server: String,
+    /// Install this local image instead of the server's (internal)
+    #[arg(long, value_name = "FILE")]
+    rootfs: Option<PathBuf>,
+    /// First write this bootloader image to the SPI NOR, RAM-booting it
+    /// from the mask ROM (internal)
+    #[arg(long, value_name = "FILE")]
+    idblock: Option<PathBuf>,
+    /// How to get into the mask ROM for --idblock
+    #[arg(long, value_enum, default_value = "auto")]
+    maskrom_via: Via,
+    /// How to check the board came up afterwards
+    #[arg(long, value_enum, default_value = "auto")]
+    post_check: install::PostCheck,
+    /// Leave the board in loader mode afterwards
+    #[arg(long)]
+    no_reset: bool,
+    /// Do not ask for confirmation
+    #[arg(short = 'y', long)]
+    yes: bool,
+    /// Show what would be done; write nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// Install even if the image's label does not match the board
+    #[arg(long)]
+    force: bool,
+    /// Seconds to wait for the board to show up
+    #[arg(long, default_value_t = 120)]
+    wait: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -148,6 +205,45 @@ fn uart_host(arg: Option<&str>) -> Result<Box<dyn UartHost>> {
         Some(u) => Box::new(u),
         None => Box::new(entry::NoUart),
     })
+}
+
+fn install(args: InstallArgs) -> Result<()> {
+    let report = report::Cli;
+    let opts = install::Options {
+        device: args.target.device.clone(),
+        idblock: args.idblock,
+        rootfs: args.rootfs,
+        wipe: args.wipe,
+        rootfs_size: args.rootfs_size,
+        channel: args.channel,
+        version: args.version,
+        maskrom_via: args.maskrom_via,
+        post_check: args.post_check,
+        no_reset: args.no_reset,
+        yes: args.yes,
+        dry_run: args.dry_run,
+        force: args.force,
+        wait: Duration::from_secs(args.wait),
+    };
+    let strong = opts.wipe || opts.idblock.is_some();
+    let mut uart = uart_host(args.target.uart.as_deref())?;
+    let prod = prod::HttpProd::new(&args.server);
+    let mut confirm = |q: &str| {
+        if strong {
+            install::terminal_confirm_strong(q)
+        } else {
+            install::terminal_confirm(q)
+        }
+    };
+    let mut env = install::Env {
+        bus: &usb::UsbBus,
+        prod: &prod,
+        uart: &mut *uart,
+        fetch: &download::fetch,
+        confirm: &mut confirm,
+        report: &report,
+    };
+    install::run(&opts, &mut env)
 }
 
 fn reset(args: ResetArgs) -> Result<()> {
@@ -301,6 +397,7 @@ fn main() -> Result<()> {
     interrupt::install();
     let cli = Cli::parse();
     match cli.command {
+        Top::Install(args) => install(args),
         Top::Info(t) => {
             if let Some(u) = t.uart.as_deref() {
                 // Only to check it resolves; info never opens it.
