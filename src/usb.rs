@@ -105,7 +105,8 @@ fn open_error(found: &Found, e: DeviceUnavailable) -> anyhow::Error {
         DeviceUnavailable::UsbError(u) => match u.kind() {
             nusb::ErrorKind::PermissionDenied if cfg!(target_os = "linux") => {
                 "\nhint: no permission for the USB device. Install leaflash's udev rules \
-                 (`leaflash udev-rules`, see the README) or run as root."
+                 (`leaflash udev-rules | sudo tee /etc/udev/rules.d/70-leafkvm.rules`, then \
+                 `sudo udevadm control --reload-rules && sudo udevadm trigger`) or run as root."
             }
             nusb::ErrorKind::Busy => "\nhint: another program has the device open.",
             nusb::ErrorKind::Unsupported | nusb::ErrorKind::NotFound if cfg!(windows) => {

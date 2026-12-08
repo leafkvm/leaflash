@@ -12,7 +12,7 @@ pub fn wsl_hint() -> String {
     "This is WSL: the board's USB devices reach Linux only through usbipd-win, and every mode \
      change (loader mode, the mask ROM) is a new device. In an administrator PowerShell, once: \
      `usbipd policy add --effect Allow --operation AutoBind --hardware-id 2207:110f`; then keep \
-     `usbipd attach --wsl --auto-attach --busid <BUSID>` running while leaflash works (see the \
-     README). Running leaflash.exe on Windows itself is simpler."
+     `usbipd attach --wsl --auto-attach --busid <BUSID>` running while leaflash works (start \
+     it once the board is in loader mode). Running leaflash.exe on Windows itself is simpler."
         .to_string()
 }
