@@ -49,7 +49,7 @@ leaflash udev-rules | sudo tee /etc/udev/rules.d/70-leafkvm.rules && sudo udevad
 
 ## Windows
 
-Loader mode needs no driver. A board in mask ROM mode needs the WinUSB driver once: install it with [Zadig](https://zadig.akeo.ie/) for the device with USB ID `2207 110F`.
+Loader mode needs no driver.
 
 ## Build
 
