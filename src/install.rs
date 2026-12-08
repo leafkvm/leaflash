@@ -239,7 +239,7 @@ pub fn plan_sd(probe: &SdProbe, wipe: bool, rootfs_size: u64, image_size: u64) -
 }
 
 /// What the board told us about itself.
-struct Board {
+pub(crate) struct Board {
     serial: String,
     device_id: String,
     provision: Option<ProvisionState>,
@@ -247,7 +247,7 @@ struct Board {
     oem_cipher: bool,
 }
 
-fn identify(loader: &mut dyn Loader, report: &dyn Report) -> Result<Board> {
+pub(crate) fn identify(loader: &mut dyn Loader, report: &dyn Report) -> Result<Board> {
     let cap = media::require_capabilities(loader)?;
     let serial = loader
         .serial()
@@ -341,6 +341,57 @@ fn server_image(
     Ok(image)
 }
 
+/// Read and check a bootloader image, before the board is touched.
+pub(crate) fn load_idblock(path: &Path, report: &dyn Report) -> Result<Idblock> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let id = Idblock::parse(data).with_context(|| format!("{}", path.display()))?;
+    id.maskrom_areas()
+        .with_context(|| format!("{}", path.display()))?;
+    report.stage(&format!("Bootloader image: {}", id.describe()));
+    Ok(id)
+}
+
+/// Get the board into the mask ROM and RAM-boot `id`; returns its loader.
+pub(crate) fn ram_boot_into_loader(
+    bus: &dyn Bus,
+    device: Option<&str>,
+    uart: &mut dyn UartHost,
+    via: Via,
+    wait: Duration,
+    id: &Idblock,
+    report: &dyn Report,
+) -> Result<Box<dyn Loader>> {
+    let found = entry::reach_maskrom(bus, device, uart, via, wait, report)?;
+    entry::ram_boot(bus, device, &found, id, report)
+}
+
+/// The plan's line for the NOR.
+pub(crate) fn nor_plan_line(path: &Path, id: &Idblock, nor: &NorProbe) -> String {
+    format!(
+        "  - write the bootloader to the SPI NOR: env ({}), idblock {} ({}, sha256 {}){}\n",
+        crate::env::LEAFKVM_MTDPARTS,
+        path.display(),
+        Size(id.data().len() as u64),
+        &id.sha256()[..16],
+        if nor.config_needs_erase() {
+            ", and erase the config region (its layout was different)"
+        } else {
+            ""
+        }
+    )
+}
+
+/// Write the bootloader to the NOR, Ctrl-C deferred until it is done.
+pub(crate) fn write_nor(
+    loader: &mut dyn Loader,
+    nor: &NorProbe,
+    id: &Idblock,
+    report: &dyn Report,
+) -> Result<()> {
+    report.stage("Writing the bootloader to the SPI NOR");
+    crate::interrupt::critical(|| nor::write_bootloader(loader, nor, id, report))
+}
+
 /// Read the board's state; the loader stays selected on the SD card.
 fn probe_board(loader: &mut dyn Loader, want_nor: bool) -> Result<(Option<NorProbe>, SdProbe)> {
     let nor = if want_nor {
@@ -361,19 +412,8 @@ fn plan_text(
     image: &Image,
 ) -> String {
     let mut t = String::from("About to:\n");
-    if let (Some(id), Some(nor)) = (idblock, nor) {
-        t += &format!(
-            "  - write the bootloader to the SPI NOR: env ({}), idblock {} ({}, sha256 {}){}\n",
-            crate::env::LEAFKVM_MTDPARTS,
-            opts.idblock.as_ref().unwrap().display(),
-            Size(id.data().len() as u64),
-            &id.sha256()[..16],
-            if nor.config_needs_erase() {
-                ", and erase the config region (its layout was different)"
-            } else {
-                ""
-            }
-        );
+    if let (Some(id), Some(nor), Some(path)) = (idblock, nor, &opts.idblock) {
+        t += &nor_plan_line(path, id, nor);
     }
     if let Some(layout) = &plan.wipe {
         t += &format!(
@@ -420,15 +460,7 @@ pub fn run(opts: &Options, env: &mut Env) -> Result<()> {
 
     // Everything that can be checked offline, before touching the board.
     let idblock = match &opts.idblock {
-        Some(path) => {
-            let data =
-                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            let id = Idblock::parse(data).with_context(|| format!("{}", path.display()))?;
-            id.maskrom_areas()
-                .with_context(|| format!("{}", path.display()))?;
-            report.stage(&format!("Bootloader image: {}", id.describe()));
-            Some(id)
-        }
+        Some(path) => Some(load_idblock(path, report)?),
         None => None,
     };
     let local = match &opts.rootfs {
@@ -452,17 +484,15 @@ pub fn run(opts: &Options, env: &mut Env) -> Result<()> {
 
     // Into loader mode (through a RAM boot of the new bootloader, if any).
     let mut loader = match &idblock {
-        Some(id) => {
-            let found = entry::reach_maskrom(
-                env.bus,
-                opts.device.as_deref(),
-                env.uart,
-                opts.maskrom_via,
-                opts.wait,
-                report,
-            )?;
-            entry::ram_boot(env.bus, opts.device.as_deref(), &found, id, report)?
-        }
+        Some(id) => ram_boot_into_loader(
+            env.bus,
+            opts.device.as_deref(),
+            env.uart,
+            opts.maskrom_via,
+            opts.wait,
+            id,
+            report,
+        )?,
         None => entry::reach_loader(env.bus, opts.device.as_deref(), env.uart, opts.wait, report)?,
     };
     let loader = &mut *loader;
@@ -506,8 +536,7 @@ pub fn run(opts: &Options, env: &mut Env) -> Result<()> {
     }
 
     if let (Some(id), Some(nor)) = (&idblock, &nor_probe) {
-        report.stage("Writing the bootloader to the SPI NOR");
-        crate::interrupt::critical(|| nor::write_bootloader(loader, nor, id, report))?;
+        write_nor(loader, nor, id, report)?;
     }
     if plan.wipe.is_some() {
         report.stage("Erasing and partitioning the SD card");
@@ -524,20 +553,35 @@ pub fn run(opts: &Options, env: &mut Env) -> Result<()> {
     }
     report.stage("Rebooting the board");
     loader.reset(ResetTarget::Normal)?;
-    post_check(opts.post_check, env, &board, &image, &partuuid)
+    let expect = Expect::Firmware {
+        label: image.fs.as_ref().map(|f| f.label.clone()),
+        partuuid,
+    };
+    post_check(opts.post_check, env.bus, env.uart, report, &board, &expect)
 }
 
-/// After the reboot: did the board come up, on the new firmware?
-fn post_check(
+/// What the board should run after the reboot.
+pub(crate) enum Expect {
+    /// The image just installed, from the slot just activated.
+    Firmware {
+        label: Option<String>,
+        partuuid: String,
+    },
+    /// Whatever it had (only the bootloader changed).
+    AnySystem,
+}
+
+/// After the reboot: did the board come up (on the new firmware)?
+pub(crate) fn post_check(
     mode: PostCheck,
-    env: &mut Env,
+    bus: &dyn Bus,
+    uart: &mut dyn UartHost,
+    report: &dyn Report,
     board: &Board,
-    image: &Image,
-    partuuid: &str,
+    expect: &Expect,
 ) -> Result<()> {
-    let report = env.report;
     let mode = match mode {
-        PostCheck::Auto if env.uart.port().is_some() => PostCheck::Uart,
+        PostCheck::Auto if uart.port().is_some() => PostCheck::Uart,
         PostCheck::Auto => PostCheck::Usb,
         m => m,
     };
@@ -556,8 +600,7 @@ fn post_check(
                     s.eq_ignore_ascii_case(&board.device_id)
                         || s.eq_ignore_ascii_case(&board.serial)
                 };
-                if env
-                    .bus
+                if bus
                     .gadgets()?
                     .iter()
                     .any(|g| g.serial.as_deref().is_some_and(ours))
@@ -568,7 +611,7 @@ fn post_check(
                     ));
                     return Ok(());
                 }
-                env.bus.sleep(bus::POLL);
+                bus.sleep(bus::POLL);
             }
             if crate::platform::is_wsl() {
                 report.stage(
@@ -579,16 +622,21 @@ fn post_check(
                 return Ok(());
             }
             bail!(
-                "the firmware was written and verified, but the board's system did not show up \
-                 on USB within 90 s; check the board (its display, or its debug UART)"
+                "the writes were verified, but the board's system did not show up on USB within \
+                 90 s; check the board (its display, or its debug UART)"
             )
         }
         PostCheck::Uart => {
             report.stage("Waiting for the board's system on the console...");
-            let (out, _) = env
-                .uart
-                .run("get-system-version; cat /proc/cmdline", Duration::from_secs(30))
-                .context("the firmware was written and verified, but logging in on the console after the reboot failed")?;
+            let (out, _) = uart
+                .run(
+                    "get-system-version; cat /proc/cmdline",
+                    Duration::from_secs(30),
+                )
+                .context(
+                    "the writes were verified, but logging in on the console after the reboot \
+                     failed",
+                )?;
             let running = out
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("FIRMWARE_LABEL="))
@@ -597,10 +645,20 @@ fn post_check(
                 .split_whitespace()
                 .find_map(|w| w.strip_prefix("root=PARTUUID="))
                 .map(str::to_ascii_lowercase);
-            let want = image.fs.as_ref().map(|f| f.label.clone());
+            let (want, partuuid) = match expect {
+                Expect::AnySystem => {
+                    report.stage(&format!(
+                        "Done: the board is up, running {} from PARTUUID {}.",
+                        running.as_deref().unwrap_or("an unlabelled system"),
+                        root.as_deref().unwrap_or("?")
+                    ));
+                    return Ok(());
+                }
+                Expect::Firmware { label, partuuid } => (label, partuuid),
+            };
             if let Some(label) = &running
-                && running == want
-                && root.as_deref() == Some(partuuid)
+                && running == *want
+                && root.as_deref() == Some(partuuid.as_str())
             {
                 report.stage(&format!(
                     "Done: the board runs {label} from the new slot (PARTUUID {partuuid})."

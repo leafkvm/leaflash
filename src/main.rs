@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 mod board;
+mod bootloader;
 mod bus;
 mod device;
 mod download;
@@ -53,6 +54,9 @@ enum Top {
     Info(TargetArgs),
     /// Reset the board: into its system, the mask ROM or loader mode
     Reset(ResetArgs),
+    /// Write a bootloader image to the SPI NOR only, RAM-booting it from the
+    /// mask ROM first; the SD card is not touched (internal)
+    Bootloader(BootloaderArgs),
     /// SPI NOR tools
     #[command(subcommand)]
     Nor(NorCommand),
@@ -178,6 +182,33 @@ enum NorCommand {
 }
 
 #[derive(Args)]
+struct BootloaderArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    /// The bootloader image (RKNS idblock)
+    #[arg(long, value_name = "FILE")]
+    idblock: PathBuf,
+    /// How to get into the mask ROM
+    #[arg(long, value_enum, default_value = "auto")]
+    maskrom_via: Via,
+    /// How to check the board came up afterwards
+    #[arg(long, value_enum, default_value = "auto")]
+    post_check: install::PostCheck,
+    /// Leave the board in loader mode afterwards
+    #[arg(long)]
+    no_reset: bool,
+    /// Do not ask for confirmation
+    #[arg(short = 'y', long)]
+    yes: bool,
+    /// Show what would be done; write nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// Seconds to wait for the board to show up
+    #[arg(long, default_value_t = 120)]
+    wait: u64,
+}
+
+#[derive(Args)]
 struct RamBootArgs {
     #[command(flatten)]
     target: TargetArgs,
@@ -242,6 +273,28 @@ fn install(args: InstallArgs) -> Result<()> {
         report: &report,
     };
     install::run(&opts, &mut env)
+}
+
+fn bootloader(args: BootloaderArgs) -> Result<()> {
+    let opts = bootloader::Options {
+        device: args.target.device.clone(),
+        idblock: args.idblock,
+        maskrom_via: args.maskrom_via,
+        post_check: args.post_check,
+        no_reset: args.no_reset,
+        yes: args.yes,
+        dry_run: args.dry_run,
+        wait: Duration::from_secs(args.wait),
+    };
+    let mut uart = uart_host(args.target.uart.as_deref())?;
+    let mut confirm = install::terminal_confirm_strong;
+    let mut env = bootloader::Env {
+        bus: &usb::UsbBus,
+        uart: &mut *uart,
+        confirm: &mut confirm,
+        report: &report::Cli,
+    };
+    bootloader::run(&opts, &mut env)
 }
 
 fn reset(args: ResetArgs) -> Result<()> {
@@ -405,6 +458,7 @@ fn main() -> Result<()> {
         }
         Top::Reset(args) => reset(args),
         Top::Nor(NorCommand::Dump { target, output }) => nor_dump(target, output),
+        Top::Bootloader(args) => bootloader(args),
         Top::RamBoot(args) => ram_boot(args),
         Top::Flash(args) => flash::run(args),
         Top::SwitchRootfs(args) => switch_rootfs::run(args),
