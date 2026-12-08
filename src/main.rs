@@ -57,7 +57,6 @@ enum Top {
     #[command(subcommand)]
     Nor(NorCommand),
     /// Load a bootloader image into RAM through the mask ROM (internal)
-    #[command(hide = true)]
     RamBoot(RamBootArgs),
     /// Flash a local image to an SD card slot (developer path)
     #[command(alias = "f", alias = "sd")]
@@ -71,7 +70,6 @@ enum Top {
     /// Print udev rules that give the logged-in user access to the board (Linux)
     UdevRules,
     /// Run a command on the board's Linux console over its debug UART (internal)
-    #[command(hide = true)]
     Console {
         /// The debug UART (the one CH340 found if omitted)
         #[arg(long)]
@@ -115,7 +113,7 @@ struct InstallArgs {
     #[arg(long)]
     version: Option<i64>,
     /// Firmware server
-    #[arg(long, default_value = prod::DEFAULT_SERVER, hide = true)]
+    #[arg(long, default_value = prod::DEFAULT_SERVER)]
     server: String,
     /// Install this local image instead of the server's (internal)
     #[arg(long, value_name = "FILE")]
